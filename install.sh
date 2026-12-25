@@ -3,8 +3,6 @@ set -euo pipefail
 
 # Resolve absolute path of this repository
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_DIR="${SCRIPT_DIR}/.venv"
-REQ_FILE="${SCRIPT_DIR}/requirements.txt"
 ENV_EXAMPLE="${SCRIPT_DIR}/.env.example"
 ENV_FILE="${SCRIPT_DIR}/.env"
 ASK_PY="${SCRIPT_DIR}/ask.py"
@@ -18,7 +16,7 @@ else
     ENV_NAME="Linux"
 fi
 
-echo "==> Installing ask-sh for ${ENV_NAME}"
+echo "==> Installing ask-sh (zero-dependency mode) for ${ENV_NAME}"
 echo "    Directory: ${SCRIPT_DIR}"
 
 # Verify Python 3 is installed
@@ -29,23 +27,13 @@ if ! command -v python3 >/dev/null 2>&1; then
     elif [[ "${ENV_NAME}" == "macOS" ]]; then
         echo "Install it with: brew install python"
     else
-        echo "Install it with your package manager (e.g. sudo apt install python3 python3-venv)."
+        echo "Install it with your package manager (e.g. sudo apt install python3)."
     fi
     exit 1
 fi
 
-# Create virtual environment inside ask-sh
-if [[ ! -d "${VENV_DIR}" ]]; then
-    echo "==> Creating virtual environment at ${VENV_DIR}"
-    python3 -m venv "${VENV_DIR}"
-else
-    echo "==> Virtual environment already exists at ${VENV_DIR}"
-fi
-
-# Install dependencies inside venv (avoids PEP 668 / --break-system-packages issues)
-echo "==> Upgrading pip and installing dependencies"
-"${VENV_DIR}/bin/python" -m pip install --upgrade pip >/dev/null
-"${VENV_DIR}/bin/pip" install -r "${REQ_FILE}"
+PYTHON_BIN="$(command -v python3)"
+echo "==> Using Python: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version))"
 
 # Ensure ask.py is executable
 chmod +x "${ASK_PY}"
@@ -59,7 +47,7 @@ else
 fi
 
 # Configure shell alias without duplicating
-ALIAS_LINE="alias ask=\"${VENV_DIR}/bin/python ${ASK_PY}\""
+ALIAS_LINE="alias ask=\"${PYTHON_BIN} ${ASK_PY}\""
 MARKER="# ask-sh CLI alias"
 
 add_alias_to_rc() {
@@ -83,7 +71,7 @@ if [[ -f "${HOME}/.zshrc" ]]; then
 fi
 
 echo ""
-echo "Installation complete!"
+echo "Installation complete! (0 extra packages installed)"
 echo ""
 echo "Next steps:"
 echo "  1. Add your Gemini API key to ${ENV_FILE}:"

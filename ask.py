@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ask-sh: Lightweight Local Terminal AI Command Assistant."""
+"""ask-sh: Ultra-lightweight local terminal AI command assistant (stdlib only)."""
 
 from __future__ import annotations
 
@@ -10,16 +10,11 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
-
-from dotenv import load_dotenv
-from rich import box
-from rich.console import Console
-from rich.panel import Panel
-from rich.prompt import Prompt
-from rich.table import Table
-from rich.text import Text
+import urllib.error
+import urllib.request
 
 try:
     import readline  # noqa: F401
@@ -27,10 +22,12 @@ except ImportError:
     readline = None  # type: ignore[assignment]
 
 MODEL_NAME = "gemini-2.5-flash"
+API_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
+)
+REQUEST_TIMEOUT_SECONDS = 30
 HISTORY_FILE = Path.home() / ".ask_sh_history.log"
 SCRIPT_DIR = Path(__file__).resolve().parent
-
-console = Console()
 
 # High-risk command patterns checked before execution.
 DANGEROUS_SUBSTRINGS: tuple[tuple[str, str], ...] = (
@@ -47,7 +44,10 @@ DANGEROUS_SUBSTRINGS: tuple[tuple[str, str], ...] = (
 
 DANGEROUS_REGEXES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"\b(?:wget|curl)\b[^|\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:wget|curl)\b[^|\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b",
+            re.IGNORECASE,
+        ),
         "Piping remote download directly into a shell",
     ),
     (
@@ -55,6 +55,63 @@ DANGEROUS_REGEXES: tuple[tuple[re.Pattern[str], str], ...] = (
         "Direct write to a block device",
     ),
 )
+
+# ANSI color helpers (disabled automatically if NO_COLOR is set or not a TTY).
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def style(text: str, *codes: str) -> str:
+    if not USE_COLOR or not codes:
+        return text
+    return f"\033[{';'.join(codes)}m{text}\033[0m"
+
+
+def print_panel(
+    title: str,
+    body_lines: list[str],
+    border_code: str = "32",
+    title_code: str = "1;32",
+) -> None:
+    """Print a clean, lightweight Unicode box panel without external libraries."""
+    term_width = shutil.get_terminal_size((78, 24)).columns
+    inner_width = max(40, min(term_width - 4, 96))
+
+    wrapped_lines: list[str] = []
+    for raw_line in body_lines:
+        if raw_line == "":
+            wrapped_lines.append("")
+            continue
+        words = raw_line.split(" ")
+        current = ""
+        for word in words:
+            if not current:
+                current = word
+            elif len(current) + 1 + len(word) <= inner_width:
+                current += " " + word
+            else:
+                wrapped_lines.append(current)
+                current = word
+        if current:
+            wrapped_lines.append(current)
+
+    content_width = max(
+        len(title) + 2,
+        *(len(line) for line in wrapped_lines),
+        36,
+    )
+    content_width = min(content_width, inner_width)
+
+    top_fill = max(0, content_width + 2 - len(title) - 3)
+    top_border = style("╭─ ", border_code) + style(title, title_code) + style(
+        " " + "─" * top_fill + "╮", border_code
+    )
+    bottom_border = style("╰" + "─" * (content_width + 2) + "╯", border_code)
+
+    print(top_border)
+    for line in wrapped_lines:
+        padding = " " * max(0, content_width - len(line))
+        print(f"{style('│', border_code)} {line}{padding} {style('│', border_code)}")
+    print(bottom_border)
 
 
 def detect_environment() -> dict[str, str]:
@@ -129,55 +186,107 @@ def detect_environment() -> dict[str, str]:
     }
 
 
+def _load_dotenv_file(path: Path) -> None:
+    """Minimal stdlib .env parser (never overrides existing env vars)."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return
+
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        os.environ.setdefault(key, val)
+
+
 def load_api_key() -> str:
-    """Load GEMINI_API_KEY from cwd .env or script directory .env."""
+    """Load GEMINI_API_KEY from env, cwd .env, or script directory .env."""
     cwd_env = Path.cwd() / ".env"
     script_env = SCRIPT_DIR / ".env"
 
     if cwd_env.is_file():
-        load_dotenv(dotenv_path=cwd_env, override=False)
+        _load_dotenv_file(cwd_env)
     if script_env.is_file():
-        load_dotenv(dotenv_path=script_env, override=False)
+        _load_dotenv_file(script_env)
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "your_api_key_here":
-        message = Text()
-        message.append("GEMINI_API_KEY is not configured.\n\n", style="bold red")
-        message.append("To get started:\n", style="bold")
-        message.append("  1. Get a free API key from Google AI Studio: https://aistudio.google.com/\n")
-        message.append(f"  2. Add it to {script_env} (or a .env file in your current directory):\n")
-        message.append("     GEMINI_API_KEY=your_actual_api_key\n")
-        message.append("  3. Or export it in your shell:\n")
-        message.append("     export GEMINI_API_KEY=your_actual_api_key")
-        console.print(
-            Panel(
-                message,
-                title="[bold red]Missing API Key[/bold red]",
-                border_style="red",
-                padding=(1, 2),
-            )
+        print_panel(
+            "Missing API Key",
+            [
+                "GEMINI_API_KEY is not configured.",
+                "",
+                "To get started:",
+                "1. Get a free API key at https://aistudio.google.com/",
+                f"2. Add it to {script_env} (or ./.env):",
+                "   GEMINI_API_KEY=your_actual_api_key",
+                "3. Or export it in your shell:",
+                "   export GEMINI_API_KEY=your_actual_api_key",
+            ],
+            border_code="31",
+            title_code="1;31",
         )
         sys.exit(1)
 
     return api_key
 
 
-def build_genai_client(api_key: str):
-    """Initialize and return a google-genai Client."""
-    try:
-        from google import genai
-    except ImportError:
-        console.print(
-            Panel(
-                "Missing dependency: [bold]google-genai[/bold].\n"
-                "Run [cyan]./install.sh[/cyan] or [cyan]pip install -r requirements.txt[/cyan].",
-                title="[bold red]Dependency Error[/bold red]",
-                border_style="red",
-            )
-        )
-        sys.exit(1)
+def call_gemini(
+    api_key: str,
+    prompt: str,
+    system_instruction: str,
+    temperature: float = 0.1,
+) -> str:
+    """Call Gemini REST API directly via urllib (zero external dependencies)."""
+    payload = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": temperature},
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        API_URL,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
 
-    return genai.Client(api_key=api_key)
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_detail = exc.read().decode("utf-8", errors="ignore")
+        try:
+            err_json = json.loads(err_detail)
+            message = err_json.get("error", {}).get("message", err_detail)
+        except json.JSONDecodeError:
+            message = err_detail or str(exc)
+        raise RuntimeError(f"Gemini API HTTP {exc.code}: {message}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Network error contacting Gemini API: {exc.reason}") from exc
+
+    candidates = body.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini returned no candidates. Try rephrasing your request.")
+
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text = "".join(part.get("text", "") for part in parts).strip()
+    if not text:
+        raise RuntimeError("Gemini returned an empty response. Try rephrasing your request.")
+    return text
 
 
 def clean_command_output(raw_text: str) -> str:
@@ -195,10 +304,8 @@ def clean_command_output(raw_text: str) -> str:
     return text
 
 
-def generate_command(client, query: str, env_info: dict[str, str]) -> str:
+def generate_command(api_key: str, query: str, env_info: dict[str, str]) -> str:
     """Translate a plain-English request into a raw OS-aware shell command."""
-    from google.genai import types
-
     system_instruction = (
         "You are an expert shell command generator. "
         f"Target OS: {env_info['os']}. "
@@ -211,42 +318,22 @@ def generate_command(client, query: str, env_info: dict[str, str]) -> str:
         "- Zero explanations, zero prefixes, zero conversational filler.\n"
         "- Prefer safe, accurate, idiomatic flags for the target OS."
     )
-
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=query,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=0.1,
-        ),
-    )
-
-    command = clean_command_output(response.text or "")
+    raw = call_gemini(api_key, query, system_instruction, temperature=0.1)
+    command = clean_command_output(raw)
     if not command:
         raise RuntimeError("Gemini returned an empty command. Try rephrasing your request.")
     return command
 
 
-def explain_command(client, command: str, env_info: dict[str, str]) -> str:
+def explain_command(api_key: str, command: str, env_info: dict[str, str]) -> str:
     """Fetch a concise 2-3 bullet plain-English explanation of a shell command."""
-    from google.genai import types
-
     system_instruction = (
         f"You are explaining a shell command for {env_info['os']} ({env_info['shell']}). "
         "Respond with a concise 2-3 bullet plain-English breakdown of what the command "
         "and its key flags do. Use simple '- ' bullet points. Keep it brief, practical, "
         "and free of extra filler."
     )
-
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=f"Explain this command:\n{command}",
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=0.2,
-        ),
-    )
-    return (response.text or "").strip()
+    return call_gemini(api_key, f"Explain this command:\n{command}", system_instruction, temperature=0.2)
 
 
 def check_dangerous(command: str) -> tuple[bool, list[str]]:
@@ -266,29 +353,44 @@ def check_dangerous(command: str) -> tuple[bool, list[str]]:
 
 
 def render_command_panel(command: str, is_dangerous: bool, reasons: list[str]) -> None:
-    """Display the generated command inside a color-coded Rich panel."""
+    """Display the generated command inside a color-coded terminal box."""
+    lines = command.splitlines()
     if is_dangerous:
-        body = Text()
-        body.append(command, style="bold white")
-        body.append("\n\nFlagged: ", style="bold bright_red")
-        body.append("; ".join(reasons), style="yellow")
-        console.print(
-            Panel(
-                body,
-                title="[bold bright_red]⚠️ CAUTION: Potentially Destructive Command[/bold bright_red]",
-                border_style="bright_red",
-                padding=(1, 2),
-            )
+        lines.append("")
+        lines.append(f"Flagged: {'; '.join(reasons)}")
+        print_panel(
+            "CAUTION: Potentially Destructive Command",
+            lines,
+            border_code="91",
+            title_code="1;91",
         )
     else:
-        console.print(
-            Panel(
-                Text(command, style="bold cyan"),
-                title="[bold green]Suggested Command[/bold green]",
-                border_style="green",
-                padding=(1, 2),
-            )
+        print_panel(
+            "Suggested Command",
+            lines,
+            border_code="32",
+            title_code="1;32",
         )
+
+
+def prompt_action(default_choice: str) -> str:
+    """Prompt user for [run/explain/edit/cancel] with validation."""
+    choices = ("run", "explain", "edit", "cancel")
+    short_map = {"r": "run", "e": "edit", "x": "explain", "c": "cancel", "q": "cancel"}
+    label = (
+        f"{style('Action', '1')} [run/explain/edit/cancel] "
+        f"({style(default_choice, '36')}): "
+    )
+
+    while True:
+        raw = input(label).strip().lower()
+        if not raw:
+            return default_choice
+        if raw in choices:
+            return raw
+        if raw in short_map:
+            return short_map[raw]
+        print(style("Please choose one of: run, explain, edit, cancel", "33"))
 
 
 def prompt_edit_command(current_command: str) -> str:
@@ -300,12 +402,12 @@ def prompt_edit_command(current_command: str) -> str:
 
         readline.set_startup_hook(prefill_hook)
         try:
-            edited = input("Edit command: ").strip()
+            edited = input(f"{style('Edit command:', '1;33')} ").strip()
         finally:
             readline.set_startup_hook(None)
         return edited or current_command
 
-    edited = Prompt.ask("[bold yellow]Edit command[/bold yellow]", default=current_command).strip()
+    edited = input(f"{style('Edit command', '1;33')} [{current_command}]: ").strip()
     return edited or current_command
 
 
@@ -321,19 +423,20 @@ def log_history(query: str, command: str) -> None:
         with HISTORY_FILE.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
     except OSError as exc:
-        console.print(f"[yellow]Warning: could not write history log: {exc}[/yellow]")
+        print(style(f"Warning: could not write history log: {exc}", "33"))
 
 
 def show_history(limit: int = 10) -> None:
     """Render the last N executed commands from ~/.ask_sh_history.log."""
     if not HISTORY_FILE.exists():
-        console.print(
-            Panel(
-                f"No history found yet at [cyan]{HISTORY_FILE}[/cyan].\n"
-                "Run a command with [bold]ask \"your request\"[/bold] to start logging.",
-                title="[bold blue]Command History[/bold blue]",
-                border_style="blue",
-            )
+        print_panel(
+            "Command History",
+            [
+                f"No history found yet at {HISTORY_FILE}.",
+                'Run a command with ask "your request" to start logging.',
+            ],
+            border_code="34",
+            title_code="1;34",
         )
         return
 
@@ -356,24 +459,18 @@ def show_history(limit: int = 10) -> None:
             entries.append({"timestamp": "-", "query": "-", "command": line})
 
     if not entries:
-        console.print("[dim]History log is empty.[/dim]")
+        print(style("History log is empty.", "2"))
         return
 
     recent = entries[-limit:]
-    table = Table(
-        title=f"Last {len(recent)} Executed Commands",
-        box=box.ROUNDED,
-        header_style="bold cyan",
-        show_lines=True,
-    )
-    table.add_column("Timestamp", style="dim", no_wrap=True)
-    table.add_column("Request", style="white")
-    table.add_column("Command", style="bold green")
-
-    for item in recent:
-        table.add_row(item["timestamp"], item["query"], item["command"])
-
-    console.print(table)
+    print(style(f"Last {len(recent)} Executed Commands", "1;36"))
+    print(style("─" * 60, "2"))
+    for idx, item in enumerate(recent, 1):
+        print(
+            f"{style(f'{idx:>2}.', '36')} {style(item['timestamp'], '2')}  "
+            f"{item['query']}"
+        )
+        print(f"    {style('$', '32')} {style(item['command'], '1;32')}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -419,33 +516,33 @@ def main() -> None:
 
     query = " ".join(args.query).strip()
     if not query:
-        console.print(
-            Panel(
-                'Usage: [bold cyan]ask "your plain-English request"[/bold cyan]\n'
-                "Run [bold]ask --help[/bold] for flags and examples.",
-                title="[bold]ask-sh[/bold]",
-                border_style="blue",
-            )
+        print_panel(
+            "ask-sh",
+            [
+                'Usage: ask "your plain-English request"',
+                "Run `ask --help` for flags and examples.",
+            ],
+            border_code="34",
+            title_code="1;34",
         )
         sys.exit(0)
 
     env_info = detect_environment()
     api_key = load_api_key()
-    client = build_genai_client(api_key)
 
+    print(style(f"Thinking ({env_info['os']})...", "36"), end="\r", flush=True)
     try:
-        with console.status(
-            f"[bold cyan]Thinking ({env_info['os']})...[/bold cyan]", spinner="dots"
-        ):
-            command = generate_command(client, query, env_info)
+        command = generate_command(api_key, query, env_info)
     except Exception as exc:
-        console.print(
-            Panel(
-                f"[bold red]Failed to generate command:[/bold red] {exc}",
-                border_style="red",
-            )
+        print(" " * 50, end="\r")
+        print_panel(
+            "Error",
+            [f"Failed to generate command: {exc}"],
+            border_code="31",
+            title_code="1;31",
         )
         sys.exit(1)
+    print(" " * 50, end="\r")
 
     auto_explain = args.explain
 
@@ -457,44 +554,40 @@ def main() -> None:
             if auto_explain:
                 auto_explain = False
                 try:
-                    with console.status("[bold blue]Explaining command...[/bold blue]", spinner="dots"):
-                        explanation = explain_command(client, command, env_info)
-                    console.print(
-                        Panel(
-                            explanation,
-                            title="[bold blue]Command Breakdown[/bold blue]",
-                            border_style="blue",
-                            padding=(1, 2),
-                        )
+                    print(style("Explaining command...", "34"), end="\r", flush=True)
+                    explanation = explain_command(api_key, command, env_info)
+                    print(" " * 40, end="\r")
+                    print_panel(
+                        "Command Breakdown",
+                        explanation.splitlines(),
+                        border_code="34",
+                        title_code="1;34",
                     )
                 except Exception as exc:
-                    console.print(f"[yellow]Could not fetch explanation: {exc}[/yellow]")
+                    print(" " * 40, end="\r")
+                    print(style(f"Could not fetch explanation: {exc}", "33"))
 
             default_choice = "cancel" if is_dangerous else "run"
-            action = Prompt.ask(
-                "[bold]Action[/bold]",
-                choices=["run", "explain", "edit", "cancel"],
-                default=default_choice,
-            )
+            action = prompt_action(default_choice)
 
             if action == "cancel":
-                console.print("[dim]Cancelled.[/dim]")
+                print(style("Cancelled.", "2"))
                 return
 
             if action == "explain":
                 try:
-                    with console.status("[bold blue]Explaining command...[/bold blue]", spinner="dots"):
-                        explanation = explain_command(client, command, env_info)
-                    console.print(
-                        Panel(
-                            explanation,
-                            title="[bold blue]Command Breakdown[/bold blue]",
-                            border_style="blue",
-                            padding=(1, 2),
-                        )
+                    print(style("Explaining command...", "34"), end="\r", flush=True)
+                    explanation = explain_command(api_key, command, env_info)
+                    print(" " * 40, end="\r")
+                    print_panel(
+                        "Command Breakdown",
+                        explanation.splitlines(),
+                        border_code="34",
+                        title_code="1;34",
                     )
                 except Exception as exc:
-                    console.print(f"[yellow]Could not fetch explanation: {exc}[/yellow]")
+                    print(" " * 40, end="\r")
+                    print(style(f"Could not fetch explanation: {exc}", "33"))
                 continue
 
             if action == "edit":
@@ -502,12 +595,12 @@ def main() -> None:
                 continue
 
             if action == "run":
-                console.print()
+                print()
                 result = subprocess.run(command, shell=True)
                 log_history(query, command)
                 sys.exit(result.returncode)
     except KeyboardInterrupt:
-        console.print("\n[dim]Interrupted. Exiting.[/dim]")
+        print("\n" + style("Interrupted. Exiting.", "2"))
         sys.exit(130)
 
 
